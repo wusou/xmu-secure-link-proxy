@@ -1,13 +1,9 @@
-//! Safe-ish Rust wrapper over the OpenVPN3 core C ABI (native/ovpn_ffi.h).
-//!
-//! Core log lines and connection events are delivered from the OpenVPN worker
-//! thread through C callbacks; we forward them onto an `mpsc` channel so the
-//! caller can drive everything from one place. `connect()` blocks, so callers
-//! run it on a dedicated thread and use [`Vpn::stop`] / [`Vpn::handle`] from
-//! elsewhere to bring it down.
+//! Safe Rust wrapper over the OpenVPN3 core C ABI (`native/ovpn_ffi.h`)
+//! with the userspace memory TUN backend.
 
 use anyhow::{Result, anyhow};
 use std::ffi::{CStr, CString, c_void};
+use std::net::Ipv4Addr;
 use std::os::raw::{c_char, c_int};
 use std::ptr;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -19,9 +15,17 @@ struct RawClient {
 
 type LogCb = extern "C" fn(*mut c_void, *const c_char);
 type EventCb = extern "C" fn(*mut c_void, c_int, c_int, *const c_char, *const c_char);
+type TunUpCb = extern "C" fn(*mut c_void, *const c_char, c_int, *const c_char, c_int);
+type PktCb = extern "C" fn(*mut c_void, *const u8, usize);
 
 unsafe extern "C" {
-    fn ovpn_client_new(user: *mut c_void, log_cb: LogCb, event_cb: EventCb) -> *mut RawClient;
+    fn ovpn_client_new(
+        user: *mut c_void,
+        log_cb: LogCb,
+        event_cb: EventCb,
+        tun_up_cb: TunUpCb,
+        pkt_cb: PktCb,
+    ) -> *mut RawClient;
     fn ovpn_client_free(client: *mut RawClient);
     fn ovpn_client_prepare(
         client: *mut RawClient,
@@ -34,42 +38,64 @@ unsafe extern "C" {
         msg_out: *mut *mut c_char,
     ) -> c_int;
     fn ovpn_client_connect(client: *mut RawClient, msg_out: *mut *mut c_char) -> c_int;
+    fn ovpn_client_send_packet(client: *mut RawClient, data: *const u8, len: usize) -> c_int;
     fn ovpn_client_stop(client: *mut RawClient);
     fn ovpn_platform() -> *mut c_char;
     fn ovpn_string_free(s: *mut c_char);
 }
 
-/// A connection event surfaced by the core (CONNECTED, DISCONNECTED, ...).
 #[derive(Debug, Clone)]
 pub struct Event {
-    #[allow(dead_code)] // part of the event surface; not all fields are consumed yet
+    #[allow(dead_code)]
     pub error: bool,
     pub fatal: bool,
     pub name: String,
     pub info: String,
 }
 
-/// Messages forwarded from the OpenVPN worker thread.
+#[derive(Debug, Clone)]
+pub struct TunConfig {
+    pub ipv4: Ipv4Addr,
+    pub prefix_len: u8,
+    pub gateway: Ipv4Addr,
+    pub mtu: usize,
+}
+
 #[derive(Debug, Clone)]
 pub enum Msg {
     Log(String),
     Event(Event),
+    TunUp(TunConfig),
 }
 
 struct Sink {
-    tx: UnboundedSender<Msg>,
+    msg_tx: UnboundedSender<Msg>,
+    pkt_tx: UnboundedSender<Vec<u8>>,
 }
 
-/// Opaque, `Send` copy of the raw client pointer so `connect()`/`stop()` can run
-/// on different threads. The core's ClientAPI explicitly permits calling
-/// `stop()` from a thread other than the one running `connect()`.
+/// Thread-safe handle to the underlying OpenVPN3 client for driving `connect`,
+/// `stop`, and `send_packet` from separate threads.
 #[derive(Clone, Copy)]
 pub struct Handle(*mut RawClient);
 unsafe impl Send for Handle {}
+unsafe impl Sync for Handle {}
+
+impl Handle {
+    pub fn send_packet(self, packet: &[u8]) -> bool {
+        if packet.is_empty() {
+            return false;
+        }
+        unsafe { ovpn_client_send_packet(self.0, packet.as_ptr(), packet.len()) == 0 }
+    }
+
+    #[allow(dead_code)]
+    pub fn stop(self) {
+        unsafe { ovpn_client_stop(self.0) }
+    }
+}
 
 pub struct Vpn {
     raw: *mut RawClient,
-    // Kept alive for the client's lifetime; the C side holds a pointer into it.
     _sink: Box<Sink>,
 }
 
@@ -78,8 +104,10 @@ extern "C" fn log_trampoline(user: *mut c_void, text: *const c_char) {
         return;
     }
     let sink = unsafe { &*(user as *const Sink) };
-    let line = unsafe { CStr::from_ptr(text) }.to_string_lossy().into_owned();
-    let _ = sink.tx.send(Msg::Log(line));
+    let line = unsafe { CStr::from_ptr(text) }
+        .to_string_lossy()
+        .into_owned();
+    let _ = sink.msg_tx.send(Msg::Log(line));
 }
 
 extern "C" fn event_trampoline(
@@ -100,7 +128,7 @@ extern "C" fn event_trampoline(
             unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
         }
     };
-    let _ = sink.tx.send(Msg::Event(Event {
+    let _ = sink.msg_tx.send(Msg::Event(Event {
         error: error != 0,
         fatal: fatal != 0,
         name: to_str(name),
@@ -108,20 +136,69 @@ extern "C" fn event_trampoline(
     }));
 }
 
+extern "C" fn tun_up_trampoline(
+    user: *mut c_void,
+    ipv4: *const c_char,
+    prefix_len: c_int,
+    gateway: *const c_char,
+    mtu: c_int,
+) {
+    if user.is_null() || ipv4.is_null() {
+        return;
+    }
+    let sink = unsafe { &*(user as *const Sink) };
+    let ip_str = unsafe { CStr::from_ptr(ipv4) }.to_string_lossy();
+    let Ok(ip) = ip_str.parse::<Ipv4Addr>() else {
+        return;
+    };
+    let gw = if gateway.is_null() {
+        ip
+    } else {
+        unsafe { CStr::from_ptr(gateway) }
+            .to_string_lossy()
+            .parse::<Ipv4Addr>()
+            .unwrap_or(ip)
+    };
+    let prefix = u8::try_from(prefix_len).unwrap_or(24).clamp(1, 32);
+    let mtu = usize::try_from(mtu).unwrap_or(1500).clamp(576, 9000);
+    let _ = sink.msg_tx.send(Msg::TunUp(TunConfig {
+        ipv4: ip,
+        prefix_len: prefix,
+        gateway: gw,
+        mtu,
+    }));
+}
+
+extern "C" fn pkt_trampoline(user: *mut c_void, data: *const u8, len: usize) {
+    if user.is_null() || data.is_null() || len == 0 {
+        return;
+    }
+    let sink = unsafe { &*(user as *const Sink) };
+    let slice = unsafe { std::slice::from_raw_parts(data, len) };
+    let _ = sink.pkt_tx.send(slice.to_vec());
+}
+
 impl Vpn {
-    pub fn new() -> Result<(Vpn, UnboundedReceiver<Msg>)> {
-        let (tx, rx) = unbounded_channel();
-        let sink = Box::new(Sink { tx });
+    pub fn new() -> Result<(Vpn, UnboundedReceiver<Msg>, UnboundedReceiver<Vec<u8>>)> {
+        let (msg_tx, msg_rx) = unbounded_channel();
+        let (pkt_tx, pkt_rx) = unbounded_channel();
+        let sink = Box::new(Sink { msg_tx, pkt_tx });
         let user = (&*sink as *const Sink) as *mut c_void;
-        let raw = unsafe { ovpn_client_new(user, log_trampoline, event_trampoline) };
+        let raw = unsafe {
+            ovpn_client_new(
+                user,
+                log_trampoline,
+                event_trampoline,
+                tun_up_trampoline,
+                pkt_trampoline,
+            )
+        };
         if raw.is_null() {
             return Err(anyhow!("ovpn_client_new returned null"));
         }
-        Ok((Vpn { raw, _sink: sink }, rx))
+        Ok((Vpn { raw, _sink: sink }, msg_rx, pkt_rx))
     }
 
-    /// Parse the profile and install credentials + peer-info. Must be called
-    /// before [`Vpn::connect`].
     pub fn prepare(
         &self,
         profile: &str,
@@ -175,7 +252,6 @@ impl Drop for Vpn {
     }
 }
 
-/// Run the blocking connect loop for `handle`. Returns when the session ends.
 pub fn run_connect(handle: Handle) -> Result<()> {
     let mut msg: *mut c_char = ptr::null_mut();
     let rc = unsafe { ovpn_client_connect(handle.0, &mut msg) };
@@ -202,7 +278,9 @@ fn check(rc: c_int, msg: *mut c_char, what: &str) -> Result<()> {
     let detail = if msg.is_null() {
         String::new()
     } else {
-        let s = unsafe { CStr::from_ptr(msg) }.to_string_lossy().into_owned();
+        let s = unsafe { CStr::from_ptr(msg) }
+            .to_string_lossy()
+            .into_owned();
         unsafe { ovpn_string_free(msg) };
         s
     };

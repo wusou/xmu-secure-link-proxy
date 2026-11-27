@@ -1,0 +1,10 @@
+LIBRARY ovpnffi
+EXPORTS
+    ovpn_client_new
+    ovpn_client_free
+    ovpn_client_prepare
+    ovpn_client_connect
+    ovpn_client_send_packet
+    ovpn_client_stop
+    ovpn_platform
+    ovpn_string_free

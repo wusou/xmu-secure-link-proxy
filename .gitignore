@@ -1,3 +1,10 @@
 /target
 /build
+/dist
+/data
 *.log
+*.zip
+session.json
+device_id
+.DS_Store
+Thumbs.db

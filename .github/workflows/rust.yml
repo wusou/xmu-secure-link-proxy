@@ -9,12 +9,12 @@ on:
     workflow_dispatch:
         inputs:
             tag:
-                description: "Release tag (e.g. v0.1.0). Leave empty to only build."
+                description: "Release tag (e.g. v0.2.0). Leave empty to only build."
                 required: false
                 default: ""
 
 permissions:
-    contents: write # needed to publish a release
+    contents: write
 
 jobs:
     build:
@@ -74,58 +74,15 @@ jobs:
               with:
                   key: ${{ matrix.target }}
 
-            - name: Cache vcpkg
-              uses: actions/cache@v4
-              with:
-                  path: |
-                      ${{ env.VCPKG_ROOT }}/installed
-                      ${{ env.VCPKG_ROOT }}/downloads
-                  key: vcpkg-${{ matrix.triplet }}-${{ hashFiles('vendor/openvpn3/vcpkg.json') }}
-                  restore-keys: |
-                      vcpkg-${{ matrix.triplet }}-
-
-            - name: Install OpenVPN3 native dependencies (vcpkg)
+            - name: Install OpenVPN3 deps via vcpkg
               shell: bash
               run: |
-                  pkgs="asio fmt jsoncpp lz4 openssl xxhash pkgconf"
-                  # tap-windows6 is a Windows-only port (TAP/DCO driver headers).
-                  if [ "${{ runner.os }}" = "Windows" ]; then
-                    pkgs="$pkgs tap-windows6"
-                  fi
-                  vcpkg install $pkgs --triplet ${{ matrix.triplet }}
-
-            - name: Diagnose OpenSSL libs
-              if: runner.os == 'Linux'
-              shell: bash
-              run: |
-                  VCPKG_LIB="$VCPKG_ROOT/installed/${{ matrix.triplet }}/lib"
-                  echo "VCPKG_LIB=$VCPKG_LIB"
-                  ls -lah "$VCPKG_LIB" | grep -E 'ssl|crypto|jsoncpp' || true
-                  file "$VCPKG_LIB"/libssl.so* || true
-                  file "$VCPKG_LIB"/libcrypto.so* || true
-                  readelf -Ws "$VCPKG_LIB"/libssl.so | grep SSL_get0_group_name || true
-                  readelf -Ws "$VCPKG_LIB"/libcrypto.so | grep EVP_MD_CTX_get_size_ex || true
-                  openssl version || true
+                  "$VCPKG_ROOT/vcpkg" install \
+                    asio fmt jsoncpp lz4 openssl xxhash pkgconf \
+                    --triplet "${{ matrix.triplet }}"
 
             - name: Build (release)
-              shell: bash
-              run: |
-                  if [ "${{ matrix.target }}" = "aarch64-unknown-linux-gnu" ]; then
-                      export VCPKG_LIB="$VCPKG_ROOT/installed/${{ matrix.triplet }}/lib"
-
-                      export LIBRARY_PATH="$VCPKG_LIB:$LIBRARY_PATH"
-                      export LD_LIBRARY_PATH="$VCPKG_LIB:$LD_LIBRARY_PATH"
-
-                      export RUSTFLAGS="-L native=$VCPKG_LIB \
-                      -C link-arg=-Wl,-rpath-link,$VCPKG_LIB \
-                      -C link-arg=-Wl,--no-as-needed \
-                      -C link-arg=-ljsoncpp \
-                      -C link-arg=-lssl \
-                      -C link-arg=-lcrypto \
-                      -C link-arg=-lstdc++ \
-                      -C link-arg=-Wl,--as-needed"
-                  fi
-                    cargo build --release --target ${{ matrix.target }}
+              run: cargo build --release --target ${{ matrix.target }}
 
             - name: Package
               id: package
@@ -152,9 +109,6 @@ jobs:
                   path: dist/*
                   if-no-files-found: error
 
-    # Publish a GitHub release only when a tag is provided — either a pushed git
-    # tag (refs/tags/v*) or a tag typed into the manual workflow_dispatch input.
-    # Otherwise the workflow just builds and leaves the artifacts attached.
     release:
         needs: build
         if: always() && (github.ref_type == 'tag' || github.event.inputs.tag != '')

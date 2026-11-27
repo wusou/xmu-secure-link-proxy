@@ -1,28 +1,32 @@
 [package]
 name = "xmu_secure_link"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
-build = "build.rs"
-
-[build-dependencies]
-cmake = "0.1"
-embed-manifest = "1"
+description = "Driverless, admin-free XMU SecureLink client (OpenVPN3 userspace TUN + smoltcp SOCKS5 proxy) with auto-generated Sparkle / Mihomo override rules"
+repository = "https://github.com/wusou/xmu-secure-link-proxy"
+license = "GPL-3.0-only"
 
 [dependencies]
 aes = "0.8"
 anyhow = "1"
 base64 = "0.22"
 cbc = { version = "0.1", features = ["alloc"] }
-clap = { version = "4", features = ["derive", "env"] }
 cipher = "0.4"
+clap = { version = "4", features = ["derive", "env"] }
 directories = "5"
+ipnet = "2"
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["json", "cookies", "rustls-tls"] }
 rsa = "0.9"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+serde_yaml_ng = "0.10"
 sha1 = "0.10"
-sysinfo = "0.30"
+smoltcp = { version = "0.12", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "socket-tcp", "socket-udp", "socket-dns"] }
+tempfile = "3"
 tokio = { version = "1", features = ["full"] }
 urlencoding = "2"
 uuid = { version = "1", features = ["v4"] }
+
+[build-dependencies]
+cmake = "0.1"

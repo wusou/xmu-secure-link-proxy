@@ -45,6 +45,7 @@ impl SecureLinkApi {
         fs::create_dir_all(data_dir)?;
         Ok(Self {
             client: Client::builder()
+                .no_proxy()
                 .cookie_store(true)
                 .user_agent("SecureLink/3.8.1 (Windows NT 10.0; Win64; x64)")
                 .build()?,
@@ -56,6 +57,67 @@ impl SecureLinkApi {
             device_id_path: data_dir.join("device_id"),
             nonce: rand::thread_rng().gen_range(1_000_000_000..=u32::MAX),
         })
+    }
+
+    pub fn logout(&mut self) -> Result<bool> {
+        self.token = None;
+        self.session = Session::default();
+        if self.session_path.exists() {
+            fs::remove_file(&self.session_path)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    pub fn session_summary(&mut self) -> String {
+        match self.load_session() {
+            Ok(true) => {
+                if self.is_access_token_expired() {
+                    if self.session.refresh_token.is_some() {
+                        "saved (access token expired, refresh token present)".into()
+                    } else {
+                        "saved (expired)".into()
+                    }
+                } else {
+                    "saved (access token valid)".into()
+                }
+            }
+            Ok(false) => "not logged in".into(),
+            Err(err) => format!("corrupted ({err})"),
+        }
+    }
+
+    /// Ensure we have a valid session and fetch VPN config, transparently
+    /// refreshing or re-running browser SSO if the server rejects with 2028.
+    pub async fn ensure_vpn_config(&mut self, force_login: bool) -> Result<Value> {
+        self.login(force_login).await?;
+        let mut vpn_config = self.get_vpn_config().await?;
+        if !force_login && is_login_expired(&vpn_config) {
+            println!(
+                "[session] SecureLink rejected the saved session (2028), trying token refresh..."
+            );
+            self.session.access_token_expire = Some(0);
+            if self.session.refresh_token.is_some()
+                && self.refresh_if_needed().await.unwrap_or(false)
+            {
+                vpn_config = self.get_vpn_config().await?;
+            }
+            if is_login_expired(&vpn_config) {
+                println!("[session] Opening browser login to obtain a fresh session...");
+                self.login(true).await?;
+                vpn_config = self.get_vpn_config().await?;
+            }
+        }
+        if return_code(&vpn_config) != 1 {
+            let message = vpn_config
+                .get("returnMsg")
+                .and_then(Value::as_str)
+                .unwrap_or("No server message");
+            return Err(anyhow!(
+                "Could not get the SecureLink VPN configuration: {message}"
+            ));
+        }
+        Ok(vpn_config)
     }
 
     pub fn load_session(&mut self) -> Result<bool> {
@@ -82,10 +144,10 @@ impl SecureLinkApi {
         Ok(())
     }
 
-    pub async fn login(&mut self, callback_url: Option<String>) -> Result<()> {
+    pub async fn login(&mut self, force: bool) -> Result<()> {
         self.load_session()?;
-        if callback_url.is_some() {
-            self.sso_login_flow(callback_url).await?;
+        if force {
+            self.sso_login_flow().await?;
             self.save_session()?;
             return Ok(());
         }
@@ -99,7 +161,7 @@ impl SecureLinkApi {
             return Ok(());
         }
 
-        self.sso_login_flow(None).await?;
+        self.sso_login_flow().await?;
         self.save_session()?;
         Ok(())
     }
@@ -173,7 +235,7 @@ impl SecureLinkApi {
         Ok(result)
     }
 
-    pub async fn sso_login_flow(&mut self, callback_url: Option<String>) -> Result<()> {
+    async fn sso_login_flow(&mut self) -> Result<()> {
         let auth_config = self.get_auth_config().await?;
         if return_code(&auth_config) != 1 {
             return Err(anyhow!(
@@ -207,12 +269,12 @@ impl SecureLinkApi {
             .pointer("/content/loginUrl")
             .and_then(Value::as_str)
             .context("loginUrl missing")?;
-        let callback_url = match callback_url.or_else(|| std::env::var("SL_CALLBACK_URL").ok()) {
-            Some(url) => url,
-            None => prompt_callback_url(login_url)?,
+        let callback_input = match std::env::var("SL_CALLBACK_URL") {
+            Ok(url) => url,
+            Err(_) => prompt_callback_url(login_url)?,
         };
-        let code = extract_query_param(&callback_url, "code")
-            .context("callback URL does not contain code parameter")?;
+        let code = extract_code_or_query_param(&callback_input)
+            .context("callback input does not contain a valid SSO code")?;
         let result = self.validate_code(&auth_name, &code).await?;
         if return_code(&result) != 1 {
             return Err(anyhow!(
@@ -422,6 +484,14 @@ pub fn return_code(value: &Value) -> i64 {
         .unwrap_or_default()
 }
 
+pub fn is_login_expired(value: &Value) -> bool {
+    return_code(value) == 2028
+        || value
+            .get("returnMsg")
+            .and_then(Value::as_str)
+            .is_some_and(|message| message.contains("(2028)"))
+}
+
 fn unix_now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -503,6 +573,25 @@ fn open_browser(url: &str) {
     if let Err(err) = result {
         println!("[login] could not launch browser automatically: {err}");
     }
+}
+
+fn extract_code_or_query_param(input: &str) -> Option<String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(code) = extract_query_param(trimmed, "code") {
+        return Some(code);
+    }
+    // Allow pasting the bare `code` value directly when there is no URL scheme/query.
+    if !trimmed.contains("://")
+        && !trimmed.contains('?')
+        && !trimmed.contains('&')
+        && !trimmed.contains(' ')
+    {
+        return Some(trimmed.to_string());
+    }
+    None
 }
 
 fn extract_query_param(url: &str, key: &str) -> Option<String> {

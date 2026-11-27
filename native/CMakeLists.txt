@@ -20,13 +20,15 @@ target_include_directories(xkey PRIVATE ${OVPN3})
 target_compile_definitions(xkey INTERFACE -DENABLE_EXTERNAL_PKI)
 add_ssl_library(xkey)
 
-# The data plane: OpenVPN3 ClientAPI implementation + our C-ABI shim, exported
-# as a shared library so CMake resolves every transitive C++ dependency and
-# Rust only has to link the single import library.
+# The data plane: OpenVPN3 ClientAPI implementation + our C-ABI shim with a
+# userspace memory TUN backend (OPENVPN_EXTERNAL_TUN_FACTORY). No TAP/DCO
+# kernel driver or administrator privileges are required.
 add_library(ovpnffi SHARED
     ${CMAKE_CURRENT_SOURCE_DIR}/ovpn_shim.cpp
     ${OVPN3}/client/ovpncli.cpp)
 target_include_directories(ovpnffi PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${OVPN3}/client)
+target_include_directories(ovpnffi AFTER PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/compat)
+target_compile_definitions(ovpnffi PRIVATE OPENVPN_EXTERNAL_TUN_FACTORY)
 add_core_dependencies(ovpnffi)
 add_json_library(ovpnffi)
 target_link_libraries(ovpnffi xkey)
@@ -37,10 +39,15 @@ if (xxHash_FOUND)
 endif ()
 
 if (WIN32)
-    # Enable the ovpn-dco-win data-channel-offload driver path (as in test/ovpncli).
-    target_compile_definitions(ovpnffi PRIVATE ENABLE_OVPNDCOWIN)
-    target_link_libraries(ovpnffi bcrypt.lib)
-    set_target_properties(ovpnffi PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
+    target_link_libraries(ovpnffi bcrypt)
+    if (MSVC)
+        set_target_properties(ovpnffi PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
+    else ()
+        # MinGW/UCRT64: use explicit .def file and drop the "lib" prefix so the
+        # output DLL is always named ovpnffi.dll.
+        set_target_properties(ovpnffi PROPERTIES PREFIX "")
+        target_sources(ovpnffi PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/ovpnffi.def)
+    endif ()
 endif ()
 
 install(TARGETS ovpnffi
