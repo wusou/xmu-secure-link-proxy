@@ -1,6 +1,6 @@
 [package]
 name = "xmu_secure_link"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 description = "Driverless, admin-free XMU SecureLink client (OpenVPN3 userspace TUN + smoltcp SOCKS5 proxy) with auto-generated Sparkle / Mihomo override rules"
 repository = "https://github.com/wusou/xmu-secure-link-proxy"

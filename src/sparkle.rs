@@ -58,9 +58,8 @@ pub fn export_sparkle_files(
     }
 
     // 1. xmu-app-rules.yaml (Mihomo classical rule-provider payload)
-    let mut payload_rules: Vec<String> = Vec::with_capacity(unique_cidrs.len() + 3);
-    payload_rules.push("DOMAIN,ip.xmu.edu.cn".into());
-    payload_rules.push("DOMAIN,ip4.xmu.edu.cn".into());
+    let mut payload_rules: Vec<String> = Vec::with_capacity(unique_cidrs.len() + 2);
+    payload_rules.push("DOMAIN-SUFFIX,xmu.edu.cn".into());
     for cidr in &unique_cidrs {
         payload_rules.push(format!("IP-CIDR,{cidr},no-resolve"));
     }
@@ -68,13 +67,15 @@ pub fn export_sparkle_files(
     write_yaml_atomic(&rules_yaml, &json!({ "payload": payload_rules }))?;
 
     // 2. sparkle-override.js (coexists with daily subscription via Sparkle Override)
-    let mut anti_loop_rules: Vec<String> = vec!["DOMAIN,svpnlink.xmu.edu.cn,DIRECT".into()];
+    let mut anti_loop_rules: Vec<String> = vec![
+        "DOMAIN,svpnlink.xmu.edu.cn,DIRECT".into(),
+        "DOMAIN,ids.xmu.edu.cn,DIRECT".into(),
+    ];
     for remote_cidr in &remote_ips {
         anti_loop_rules.push(format!("IP-CIDR,{remote_cidr},DIRECT,no-resolve"));
     }
     let mut routed_rules: Vec<String> = Vec::with_capacity(unique_cidrs.len() + 2);
-    routed_rules.push("DOMAIN,ip.xmu.edu.cn,XMU 自动回退".into());
-    routed_rules.push("DOMAIN,ip4.xmu.edu.cn,XMU 自动回退".into());
+    routed_rules.push("DOMAIN-SUFFIX,xmu.edu.cn,XMU 自动回退".into());
     for cidr in &unique_cidrs {
         routed_rules.push(format!("IP-CIDR,{cidr},XMU 自动回退,no-resolve"));
     }
@@ -138,8 +139,7 @@ function main(config) {{
 
     // 3. sparkle-local-proxy.yaml (standalone test profile)
     let mut standalone_rules = anti_loop_rules;
-    standalone_rules.push("DOMAIN,ip.xmu.edu.cn,XMU SecureLink".into());
-    standalone_rules.push("DOMAIN,ip4.xmu.edu.cn,XMU SecureLink".into());
+    standalone_rules.push("DOMAIN-SUFFIX,xmu.edu.cn,XMU SecureLink".into());
     for cidr in &unique_cidrs {
         standalone_rules.push(format!("IP-CIDR,{cidr},XMU SecureLink,no-resolve"));
     }
